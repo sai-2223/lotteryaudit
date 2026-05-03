@@ -4,6 +4,7 @@ import psycopg2.extras
 import pandas as pd
 from fpdf import FPDF
 import datetime
+import os
 
 # ─── DATABASE CONNECTION ──────────────────────────────────
 def get_conn():
@@ -23,6 +24,22 @@ TICKET_BOOKS = {
     30: {"tickets": 20,  "max": 19},
     50: {"tickets": 18,  "max": 17},
 }
+
+# ─── DB MIGRATION ─────────────────────────────────────────
+def migrate_db():
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            ALTER TABLE lotteries
+            ADD COLUMN IF NOT EXISTS box_number TEXT
+        """)
+        conn.commit()
+        conn.close()
+    except:
+        pass
+
+migrate_db()
 
 # ─── DB HELPERS ───────────────────────────────────────────
 def get_stores():
@@ -60,22 +77,29 @@ def update_store_pin(store_id, pin):
 def get_lotteries(store_id):
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute(
-        "SELECT * FROM lotteries WHERE store_id=%s AND active=1 "
-        "ORDER BY price, name",
-        (store_id,)
-    )
+    cur.execute("""
+        SELECT * FROM lotteries
+        WHERE store_id=%s AND active=1
+        ORDER BY
+            NULLIF(box_number, '') IS NULL,
+            CAST(NULLIF(box_number, '0') AS INTEGER)
+                ASC NULLS LAST,
+            price ASC,
+            name ASC
+    """, (store_id,))
     rows = cur.fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
-def add_lottery(name, price, store_id, pack_number=""):
+def add_lottery(name, price, store_id,
+                pack_number="", box_number=""):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO lotteries (name, price, pack_number, store_id, active) "
-        "VALUES (%s, %s, %s, %s, 1)",
-        (name, price, pack_number, store_id)
+        "INSERT INTO lotteries "
+        "(name, price, pack_number, box_number, store_id, active) "
+        "VALUES (%s, %s, %s, %s, %s, 1)",
+        (name, price, pack_number, box_number, store_id)
     )
     conn.commit()
     conn.close()
@@ -113,8 +137,8 @@ def save_audit(store_id, audit_number, staff_name, entries):
     time_str = now.strftime("%H:%M:%S")
 
     cur.execute(
-        "INSERT INTO audits (store_id, audit_number, staff_name, date, "
-        "timestamp) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+        "INSERT INTO audits (store_id, audit_number, staff_name, "
+        "date, timestamp) VALUES (%s, %s, %s, %s, %s) RETURNING id",
         (store_id, audit_number, staff_name, date_str, time_str)
     )
     audit_id = cur.fetchone()["id"]
@@ -126,8 +150,9 @@ def save_audit(store_id, audit_number, staff_name, entries):
         revenue = sold * entry["price"]
         cur.execute("""
             INSERT INTO audit_entries
-            (audit_id, lottery_id, previous_remaining, current_remaining,
-             tickets_sold, revenue, is_new_book, prev_change_reason)
+            (audit_id, lottery_id, previous_remaining,
+             current_remaining, tickets_sold, revenue,
+             is_new_book, prev_change_reason)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             audit_id, entry["lottery_id"], prev, curr,
@@ -146,7 +171,8 @@ def get_audit_history(store_id, date=None):
     query = """
         SELECT
             a.audit_number, a.staff_name, a.date, a.timestamp,
-            l.name as lottery_name, l.price, l.pack_number,
+            l.name as lottery_name, l.price,
+            l.pack_number, l.box_number,
             ae.previous_remaining, ae.current_remaining,
             ae.tickets_sold, ae.revenue, ae.is_new_book,
             ae.prev_change_reason
@@ -159,7 +185,8 @@ def get_audit_history(store_id, date=None):
     if date:
         query += " AND a.date = %s"
         params.append(date)
-    query += " ORDER BY a.date DESC, a.timestamp DESC, a.audit_number ASC"
+    query += " ORDER BY a.date DESC, a.timestamp DESC, " \
+             "a.audit_number ASC"
     cur.execute(query, params)
     rows = cur.fetchall()
     conn.close()
@@ -172,7 +199,8 @@ def get_today_audit_count(store_id):
     cur = conn.cursor()
     today = datetime.date.today().strftime("%Y-%m-%d")
     cur.execute(
-        "SELECT COUNT(*) as cnt FROM audits WHERE store_id=%s AND date=%s",
+        "SELECT COUNT(*) as cnt FROM audits "
+        "WHERE store_id=%s AND date=%s",
         (store_id, today)
     )
     row = cur.fetchone()
@@ -183,7 +211,8 @@ def get_lottery_id(name, store_id):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id FROM lotteries WHERE name=%s AND store_id=%s "
+        "SELECT id FROM lotteries "
+        "WHERE name=%s AND store_id=%s "
         "ORDER BY id DESC LIMIT 1",
         (name, store_id)
     )
@@ -203,14 +232,20 @@ def generate_report_pdf(store_name, date, audit_data):
     pdf.set_font("Helvetica", "B", 14)
     pdf.set_text_color(255, 255, 255)
     pdf.set_xy(15, 5)
-    pdf.cell(0, 10, f"Lottery Audit Report - {store_name}", ln=False)
+    pdf.cell(
+        0, 10,
+        f"Lottery Audit Report - {store_name}",
+        ln=False
+    )
     pdf.set_font("Helvetica", "", 9)
     pdf.set_xy(140, 7)
     pdf.cell(0, 8, f"Date: {date}", ln=True)
     pdf.ln(8)
 
     for audit_num in sorted(audit_data["audit_number"].unique()):
-        audit_rows = audit_data[audit_data["audit_number"] == audit_num]
+        audit_rows = audit_data[
+            audit_data["audit_number"] == audit_num
+        ]
         staff = audit_rows["staff_name"].iloc[0]
         time = audit_rows["timestamp"].iloc[0]
 
@@ -218,7 +253,8 @@ def generate_report_pdf(store_name, date, audit_data):
         pdf.set_text_color(26, 95, 71)
         pdf.cell(
             0, 8,
-            f"Audit #{audit_num}  -  Staff: {staff}  -  Time: {time}",
+            f"Audit #{audit_num}  -  "
+            f"Staff: {staff}  -  Time: {time}",
             ln=True
         )
         pdf.ln(2)
@@ -226,20 +262,22 @@ def generate_report_pdf(store_name, date, audit_data):
         pdf.set_fill_color(26, 95, 71)
         pdf.set_text_color(255, 255, 255)
         pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(40, 7, "Lottery", fill=True)
-        pdf.cell(22, 7, "Pack No.", fill=True)
-        pdf.cell(14, 7, "Price", fill=True)
-        pdf.cell(22, 7, "Prev Left", fill=True)
-        pdf.cell(22, 7, "Curr Left", fill=True)
-        pdf.cell(18, 7, "Sold", fill=True)
-        pdf.cell(22, 7, "Revenue", fill=True)
-        pdf.cell(16, 7, "Edited", fill=True)
+        pdf.cell(35, 7, "Lottery", fill=True)
+        pdf.cell(18, 7, "Pack No.", fill=True)
+        pdf.cell(14, 7, "Box No.", fill=True)
+        pdf.cell(12, 7, "Price", fill=True)
+        pdf.cell(20, 7, "Prev Left", fill=True)
+        pdf.cell(20, 7, "Curr Left", fill=True)
+        pdf.cell(16, 7, "Sold", fill=True)
+        pdf.cell(20, 7, "Revenue", fill=True)
+        pdf.cell(12, 7, "Edited", fill=True)
         pdf.ln()
 
         pdf.set_font("Helvetica", "", 9)
         total_rev = 0
         for i, (_, row) in enumerate(audit_rows.iterrows()):
-            pdf.set_fill_color(235, 248, 242) if i % 2 == 0 \
+            pdf.set_fill_color(235, 248, 242) \
+                if i % 2 == 0 \
                 else pdf.set_fill_color(255, 255, 255)
             pdf.set_text_color(40, 40, 40)
             name = str(row["lottery_name"])
@@ -247,25 +285,36 @@ def generate_report_pdf(store_name, date, audit_data):
                 name += " (NEW)"
             pack = str(row["pack_number"]) \
                 if row["pack_number"] else "-"
+            box = str(row["box_number"]) \
+                if row.get("box_number") else "-"
             prev_str = str(int(row["previous_remaining"])) \
-                if row["previous_remaining"] is not None else "NEW"
-            edited = "Yes" if row.get("prev_change_reason") else ""
-            pdf.cell(40, 6, name[:20], fill=True)
-            pdf.cell(22, 6, pack[:12], fill=True)
-            pdf.cell(14, 6, f"${row['price']}", fill=True)
-            pdf.cell(22, 6, prev_str, fill=True)
-            pdf.cell(22, 6, str(int(row["current_remaining"])), fill=True)
-            pdf.cell(18, 6, str(int(row["tickets_sold"])), fill=True)
-            pdf.cell(22, 6, f"${row['revenue']:.2f}", fill=True)
-            pdf.cell(16, 6, edited, fill=True)
+                if row["previous_remaining"] is not None \
+                else "NEW"
+            edited = "Yes" \
+                if row.get("prev_change_reason") else ""
+            pdf.cell(35, 6, name[:18], fill=True)
+            pdf.cell(18, 6, pack[:10], fill=True)
+            pdf.cell(14, 6, box[:8], fill=True)
+            pdf.cell(12, 6, f"${row['price']}", fill=True)
+            pdf.cell(20, 6, prev_str, fill=True)
+            pdf.cell(20, 6,
+                     str(int(row["current_remaining"])),
+                     fill=True)
+            pdf.cell(16, 6,
+                     str(int(row["tickets_sold"])),
+                     fill=True)
+            pdf.cell(20, 6,
+                     f"${row['revenue']:.2f}",
+                     fill=True)
+            pdf.cell(12, 6, edited, fill=True)
             pdf.ln()
             total_rev += row["revenue"]
 
         pdf.set_fill_color(195, 230, 215)
         pdf.set_text_color(20, 80, 60)
         pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(160, 7, "AUDIT TOTAL", fill=True)
-        pdf.cell(16, 7, f"${total_rev:.2f}", fill=True)
+        pdf.cell(155, 7, "AUDIT TOTAL", fill=True)
+        pdf.cell(12, 7, f"${total_rev:.2f}", fill=True)
         pdf.ln(10)
 
     daily_total = audit_data["revenue"].sum()
@@ -342,7 +391,8 @@ st.markdown("""
         background: #f0faf5 !important;
     }
     .stButton button[kind="primary"] {
-        background: linear-gradient(135deg, #1a5f47, #0e8a5f) !important;
+        background: linear-gradient(
+            135deg, #1a5f47, #0e8a5f) !important;
         border: none !important;
         color: #ffffff !important;
         font-weight: 600 !important;
@@ -380,6 +430,12 @@ st.markdown("""
         border-radius: 10px !important;
         overflow: hidden !important;
         box-shadow: 0 2px 6px rgba(0,0,0,0.04) !important;
+    }
+    .streamlit-expanderHeader {
+        background: #ffffff !important;
+        border: 1px solid #d0dce8 !important;
+        border-radius: 8px !important;
+        color: #2a4a5a !important;
     }
     h1 { color: #1a2a3a !important; font-size: 1.8rem !important; }
     h2 { color: #1a2a3a !important; }
@@ -480,20 +536,22 @@ if not st.session_state.logged_in_store:
     with col2:
         stores = get_stores()
         if not stores:
-            st.info("No stores set up yet. Add one via Supabase SQL.")
+            st.info("No stores set up yet.")
             st.stop()
-
         store_names = [s["name"] for s in stores]
         selected = st.selectbox("Select Store", store_names)
         pin_input = st.text_input(
             "Store PIN", type="password",
             placeholder="Enter PIN"
         )
-        if st.button("Login", type="primary", use_container_width=True):
+        if st.button("Login", type="primary",
+                     use_container_width=True):
             store = next(
-                (s for s in stores if s["name"] == selected), None
+                (s for s in stores if s["name"] == selected),
+                None
             )
-            if store and str(store.get("pin", "0000")) == pin_input:
+            if store and \
+                    str(store.get("pin", "0000")) == pin_input:
                 st.session_state.logged_in_store = selected
                 st.session_state.logged_in_store_id = store["id"]
                 st.rerun()
@@ -507,8 +565,8 @@ store_id = st.session_state.logged_in_store_id
 
 with st.sidebar:
     st.markdown(
-        "<h2 style='color:#1a5f47;font-size:1.3rem;margin-bottom:.5rem'>"
-        "🎟️ Lottery Audit</h2>",
+        "<h2 style='color:#1a5f47;font-size:1.3rem;"
+        "margin-bottom:.5rem'>🎟️ Lottery Audit</h2>",
         unsafe_allow_html=True
     )
     st.markdown(
@@ -546,7 +604,8 @@ with st.sidebar:
 
 # ─── PAGE: NEW AUDIT ──────────────────────────────────────
 if page == "📋 New Audit":
-    st.markdown("<h1>📋 New Audit Entry</h1>", unsafe_allow_html=True)
+    st.markdown("<h1>📋 New Audit Entry</h1>",
+                unsafe_allow_html=True)
 
     if not staff_name:
         st.warning("Please enter your name in the sidebar.")
@@ -570,7 +629,8 @@ if page == "📋 New Audit":
         <div><div class='info-label'>Audit #</div>
         <div class='info-value-accent'>{audit_number}</div></div>
         <div><div class='info-label'>Staff</div>
-        <div class='info-value'>{staff_name if staff_name else '-'}</div></div>
+        <div class='info-value'>
+            {staff_name if staff_name else '-'}</div></div>
     </div>
     """, unsafe_allow_html=True)
 
@@ -579,15 +639,19 @@ if page == "📋 New Audit":
         entries = []
         for lot in lotteries:
             prev = get_last_remaining(lot["id"], store_id)
-            max_val = TICKET_BOOKS.get(lot["price"], {}).get("max", 0)
+            max_val = TICKET_BOOKS.get(
+                lot["price"], {}
+            ).get("max", 0)
             entries.append({
                 "lottery_id": lot["id"],
                 "lottery_name": lot["name"],
                 "price": lot["price"],
                 "pack_number": lot.get("pack_number", "") or "",
+                "box_number": lot.get("box_number", "") or "",
                 "previous_remaining": prev,
                 "auto_previous_remaining": prev,
-                "current_remaining": prev if prev is not None else max_val,
+                "current_remaining": prev
+                    if prev is not None else max_val,
                 "is_new_book": False,
                 "prev_reason": ""
             })
@@ -598,8 +662,9 @@ if page == "📋 New Audit":
 
     hc = st.columns([3, 2, 1, 1, 1, 1, 1, 0.5])
     for col, label in zip(hc, [
-        "Lottery", "Pack No.", "Price",
-        "Prev Remaining", "Curr Remaining", "Sold", "Revenue", ""
+        "Lottery", "Pack / Box", "Price",
+        "Prev Remaining", "Curr Remaining",
+        "Sold", "Revenue", ""
     ]):
         col.markdown(
             f"<div class='col-header'>{label}</div>",
@@ -616,13 +681,17 @@ if page == "📋 New Audit":
 
     for i, entry in enumerate(entries):
         cols = st.columns([3, 2, 1, 1, 1, 1, 1, 0.5])
-        max_val = TICKET_BOOKS.get(entry["price"], {}).get("max", 999)
+        max_val = TICKET_BOOKS.get(
+            entry["price"], {}
+        ).get("max", 999)
 
         with cols[0]:
             if entry["is_new_book"]:
                 st.markdown(
-                    f"<div class='cell-text'>{entry['lottery_name']}"
-                    f"<span class='new-badge'>NEW BOOK</span></div>",
+                    f"<div class='cell-text'>"
+                    f"{entry['lottery_name']}"
+                    f"<span class='new-badge'>NEW BOOK</span>"
+                    f"</div>",
                     unsafe_allow_html=True
                 )
             else:
@@ -634,22 +703,30 @@ if page == "📋 New Audit":
 
         with cols[1]:
             pack = entry.get("pack_number", "")
+            box = entry.get("box_number", "")
+            parts = []
+            if pack:
+                parts.append(f"Pack: {pack}")
+            if box:
+                parts.append(f"Box: {box}")
+            display = " | ".join(parts) if parts else "-"
             st.markdown(
-                f"<div class='cell-muted'>"
-                f"{pack if pack else '-'}</div>",
+                f"<div class='cell-muted'>{display}</div>",
                 unsafe_allow_html=True
             )
 
         with cols[2]:
             st.markdown(
-                f"<div class='cell-price'>${entry['price']}</div>",
+                f"<div class='cell-price'>"
+                f"${entry['price']}</div>",
                 unsafe_allow_html=True
             )
 
         with cols[3]:
             auto_prev = entry.get("auto_previous_remaining")
             prev_default = int(entry["previous_remaining"]) \
-                if entry["previous_remaining"] is not None else 0
+                if entry["previous_remaining"] is not None \
+                else 0
 
             edited_prev = st.number_input(
                 f"prev_{i}",
@@ -693,8 +770,8 @@ if page == "📋 New Audit":
             if prev_val is not None:
                 sold = max(0, int(prev_val) - int(curr))
                 st.markdown(
-                    f"<div class='sold-green' style='padding:.35rem 0'>"
-                    f"{sold}</div>",
+                    f"<div class='sold-green' "
+                    f"style='padding:.35rem 0'>{sold}</div>",
                     unsafe_allow_html=True
                 )
                 total_sold += sold
@@ -743,7 +820,7 @@ if page == "📋 New Audit":
                     f"now {entries[i]['previous_remaining']})",
                     value=entry.get("prev_reason", ""),
                     key=f"reason_{i}",
-                    placeholder="e.g. Previous audit entry was incorrect"
+                    placeholder="e.g. Previous entry was incorrect"
                 )
                 entries[i]["prev_reason"] = reason
 
@@ -759,14 +836,14 @@ if page == "📋 New Audit":
         <div>
             <span style='color:#7a9ab0;font-size:12px'>
                 Tickets Sold</span><br>
-            <span style='color:#1a5f47;font-weight:700;font-size:1.2rem'>
-                {total_sold}</span>
+            <span style='color:#1a5f47;font-weight:700;
+            font-size:1.2rem'>{total_sold}</span>
         </div>
         <div>
             <span style='color:#7a9ab0;font-size:12px'>
                 Total Revenue</span><br>
-            <span style='color:#1a5f47;font-weight:700;font-size:1.4rem'>
-                ${total_revenue:.2f}</span>
+            <span style='color:#1a5f47;font-weight:700;
+            font-size:1.4rem'>${total_revenue:.2f}</span>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -775,11 +852,12 @@ if page == "📋 New Audit":
 
     with st.expander("+ Add Lottery Mid-Audit"):
         st.markdown(
-            "<p style='color:#7a9ab0;font-size:13px'>Use this when a "
-            "new lottery is added between audits</p>",
+            "<p style='color:#7a9ab0;font-size:13px'>"
+            "Use this when a new lottery is added "
+            "between audits</p>",
             unsafe_allow_html=True
         )
-        nc1, nc2, nc3, nc4 = st.columns(4)
+        nc1, nc2, nc3, nc4, nc5 = st.columns(5)
         with nc1:
             new_lot_name = st.text_input(
                 "Lottery Name", key="new_lot_name"
@@ -796,25 +874,35 @@ if page == "📋 New Audit":
                 key="new_pack"
             )
         with nc4:
+            new_box = st.text_input(
+                "Box Number",
+                placeholder="e.g. 1",
+                key="new_box"
+            )
+        with nc5:
             new_lot_type = st.radio(
                 "Book type",
                 ["New Book", "Existing Book"],
-                key="new_lot_type", horizontal=True
+                key="new_lot_type",
+                horizontal=True
             )
 
         if st.button("Add to This Audit", key="add_lot_btn"):
             if new_lot_name:
                 add_lottery(
-                    new_lot_name, new_lot_price, store_id, new_pack
+                    new_lot_name, new_lot_price,
+                    store_id, new_pack, new_box
                 )
                 new_id = get_lottery_id(new_lot_name, store_id)
                 max_val = TICKET_BOOKS[new_lot_price]["max"]
-                prev = max_val if new_lot_type == "New Book" else None
+                prev = max_val \
+                    if new_lot_type == "New Book" else None
                 entries.append({
                     "lottery_id": new_id,
                     "lottery_name": new_lot_name,
                     "price": new_lot_price,
                     "pack_number": new_pack,
+                    "box_number": new_box,
                     "previous_remaining": prev,
                     "auto_previous_remaining": prev,
                     "current_remaining": max_val,
@@ -824,7 +912,8 @@ if page == "📋 New Audit":
                 st.session_state.audit_entries = entries
                 st.success(
                     f"Added {new_lot_name} (${new_lot_price}) "
-                    f"Pack #{new_pack} - {new_lot_type}"
+                    f"Pack #{new_pack} Box #{new_box} "
+                    f"- {new_lot_type}"
                 )
                 st.rerun()
 
@@ -839,24 +928,31 @@ if page == "📋 New Audit":
             else:
                 missing_reasons = []
                 for entry in entries:
-                    auto_prev = entry.get("auto_previous_remaining")
+                    auto_prev = entry.get(
+                        "auto_previous_remaining"
+                    )
                     if (auto_prev is not None and
-                            entry["previous_remaining"] != int(auto_prev)
-                            and not entry.get(
+                            entry["previous_remaining"] !=
+                            int(auto_prev) and
+                            not entry.get(
                                 "prev_reason", "").strip()):
-                        missing_reasons.append(entry["lottery_name"])
+                        missing_reasons.append(
+                            entry["lottery_name"]
+                        )
 
                 if missing_reasons:
                     st.error(
-                        f"Please enter a reason for changing the "
-                        f"previous count on: "
+                        f"Please enter a reason for changing "
+                        f"the previous count on: "
                         f"{', '.join(missing_reasons)}"
                     )
                 else:
                     final_entries = [{
                         "lottery_id": e["lottery_id"],
-                        "previous_remaining": e["previous_remaining"],
-                        "current_remaining": e["current_remaining"],
+                        "previous_remaining":
+                            e["previous_remaining"],
+                        "current_remaining":
+                            e["current_remaining"],
                         "price": e["price"],
                         "is_new_book": e["is_new_book"],
                         "prev_reason": e.get("prev_reason", "")
@@ -874,7 +970,8 @@ if page == "📋 New Audit":
 
 # ─── PAGE: REPORTS ────────────────────────────────────────
 elif page == "📊 Reports":
-    st.markdown("<h1>📊 Audit Reports</h1>", unsafe_allow_html=True)
+    st.markdown("<h1>📊 Audit Reports</h1>",
+                unsafe_allow_html=True)
 
     report_date = st.date_input(
         "Select Date", value=datetime.date.today()
@@ -891,8 +988,10 @@ elif page == "📊 Reports":
     st.markdown("<br>", unsafe_allow_html=True)
     m1, m2, m3 = st.columns(3)
     m1.metric("Audits Today", data["audit_number"].nunique())
-    m2.metric("Total Tickets Sold", int(data["tickets_sold"].sum()))
-    m3.metric("Total Revenue", f"${data['revenue'].sum():.2f}")
+    m2.metric("Total Tickets Sold",
+              int(data["tickets_sold"].sum()))
+    m3.metric("Total Revenue",
+              f"${data['revenue'].sum():.2f}")
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
@@ -910,33 +1009,42 @@ elif page == "📊 Reports":
                 Staff: {staff}</div>
             <div style='color:#7a9ab0;font-size:13px'>
                 Time: {time}</div>
-            <div style='color:#1a5f47;font-weight:700;font-size:1.1rem'>
-                ${audit_rev:.2f}</div>
+            <div style='color:#1a5f47;font-weight:700;
+            font-size:1.1rem'>${audit_rev:.2f}</div>
         </div>
         """, unsafe_allow_html=True)
 
         display_df = audit_rows[[
-            "lottery_name", "pack_number", "price",
-            "previous_remaining", "current_remaining",
-            "tickets_sold", "revenue", "prev_change_reason"
+            "lottery_name", "pack_number", "box_number",
+            "price", "previous_remaining",
+            "current_remaining", "tickets_sold",
+            "revenue", "prev_change_reason"
         ]].copy()
         display_df.columns = [
-            "Lottery", "Pack No.", "Price $",
+            "Lottery", "Pack No.", "Box No.", "Price $",
             "Prev Remaining", "Curr Remaining",
             "Tickets Sold", "Revenue $", "Edit Reason"
         ]
         display_df["Revenue $"] = display_df["Revenue $"].apply(
             lambda x: f"${x:.2f}"
         )
-        display_df["Pack No."] = display_df["Pack No."].fillna("-")
+        display_df["Pack No."] = \
+            display_df["Pack No."].fillna("-")
+        display_df["Box No."] = \
+            display_df["Box No."].fillna("-")
         display_df["Edit Reason"] = \
             display_df["Edit Reason"].fillna("")
         st.dataframe(
-            display_df, use_container_width=True, hide_index=True
+            display_df,
+            use_container_width=True,
+            hide_index=True
         )
 
     st.markdown("<hr>", unsafe_allow_html=True)
-    st.markdown("<h3>Audit Comparison</h3>", unsafe_allow_html=True)
+    st.markdown(
+        "<h3>Audit Comparison</h3>",
+        unsafe_allow_html=True
+    )
     comparison = data.groupby("audit_number").agg(
         Tickets_Sold=("tickets_sold", "sum"),
         Revenue=("revenue", "sum")
@@ -946,11 +1054,15 @@ elif page == "📊 Reports":
         lambda x: f"${x:.2f}"
     )
     st.dataframe(
-        comparison, use_container_width=True, hide_index=True
+        comparison,
+        use_container_width=True,
+        hide_index=True
     )
 
     st.markdown("<hr>", unsafe_allow_html=True)
-    pdf_bytes = generate_report_pdf(selected_store, date_str, data)
+    pdf_bytes = generate_report_pdf(
+        selected_store, date_str, data
+    )
     st.download_button(
         label="Download PDF Report",
         data=pdf_bytes,
@@ -970,7 +1082,10 @@ elif page == "⚙️ Manage":
     )
 
     with tab1:
-        st.markdown("<h3>Add New Store</h3>", unsafe_allow_html=True)
+        st.markdown(
+            "<h3>Add New Store</h3>",
+            unsafe_allow_html=True
+        )
         nc1, nc2, nc3 = st.columns([3, 1, 1])
         with nc1:
             new_store = st.text_input(
@@ -994,14 +1109,16 @@ elif page == "⚙️ Manage":
                     st.error("Enter both store name and PIN.")
 
         st.markdown("<hr>", unsafe_allow_html=True)
-        st.markdown("<h3>All Stores</h3>", unsafe_allow_html=True)
+        st.markdown("<h3>All Stores</h3>",
+                    unsafe_allow_html=True)
         stores = get_stores()
         if stores:
             for s in stores:
                 sc = st.columns([3, 1])
                 with sc[0]:
                     st.markdown(
-                        f"<div class='cell-text'>{s['name']}</div>",
+                        f"<div class='cell-text'>"
+                        f"{s['name']}</div>",
                         unsafe_allow_html=True
                     )
                 with sc[1]:
@@ -1020,7 +1137,7 @@ elif page == "⚙️ Manage":
             unsafe_allow_html=True
         )
 
-        lc1, lc2, lc3, lc4 = st.columns([3, 1, 2, 1])
+        lc1, lc2, lc3, lc4, lc5 = st.columns([3, 1, 2, 1, 1])
         with lc1:
             lot_name = st.text_input(
                 "Lottery Name",
@@ -1035,15 +1152,20 @@ elif page == "⚙️ Manage":
                 "Pack Number", placeholder="e.g. 004521"
             )
         with lc4:
+            lot_box = st.text_input(
+                "Box Number", placeholder="e.g. 1"
+            )
+        with lc5:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("Add Lottery", type="primary"):
                 if lot_name:
                     add_lottery(
-                        lot_name, lot_price, store_id, lot_pack
+                        lot_name, lot_price,
+                        store_id, lot_pack, lot_box
                     )
                     st.success(
                         f"Added '{lot_name}' (${lot_price}) "
-                        f"Pack #{lot_pack}"
+                        f"Pack #{lot_pack} Box #{lot_box}"
                     )
                     st.rerun()
 
@@ -1051,9 +1173,10 @@ elif page == "⚙️ Manage":
         <div style='background:#f8fbf9;border:1px solid #c8e0d4;
         border-radius:8px;padding:.75rem 1rem;margin:1rem 0;
         font-size:13px;color:#4a7a6a'>
-        Book sizes: $1=300 (0-299) | $2=150 (0-149) | $3=100 (0-99)
-        | $5=60 (0-59) | $10=30 (0-29) | $20=15 (0-14) |
-        $25=24 (0-23) | $30=20 (0-19) | $50=18 (0-17)
+        Book sizes: $1=300 (0-299) | $2=150 (0-149) |
+        $3=100 (0-99) | $5=60 (0-59) | $10=30 (0-29) |
+        $20=15 (0-14) | $25=24 (0-23) |
+        $30=20 (0-19) | $50=18 (0-17)
         </div>
         """, unsafe_allow_html=True)
 
@@ -1065,24 +1188,26 @@ elif page == "⚙️ Manage":
 
         lots = get_lotteries(store_id)
         if lots:
-            hdr = st.columns([3, 1, 2, 0.5])
-            for col, label in zip(
-                hdr,
-                ["Lottery Name", "Price", "Pack Number", ""]
-            ):
+            hdr = st.columns([3, 1, 2, 1, 0.5])
+            for col, label in zip(hdr, [
+                "Lottery Name", "Price",
+                "Pack Number", "Box Number", ""
+            ]):
                 col.markdown(
                     f"<div class='col-header'>{label}</div>",
                     unsafe_allow_html=True
                 )
             st.markdown(
-                "<hr style='margin:.3rem 0;border-color:#e8eef4'>",
+                "<hr style='margin:.3rem 0;"
+                "border-color:#e8eef4'>",
                 unsafe_allow_html=True
             )
             for lot in lots:
-                lrow = st.columns([3, 1, 2, 0.5])
+                lrow = st.columns([3, 1, 2, 1, 0.5])
                 with lrow[0]:
                     st.markdown(
-                        f"<div class='cell-text'>{lot['name']}</div>",
+                        f"<div class='cell-text'>"
+                        f"{lot['name']}</div>",
                         unsafe_allow_html=True
                     )
                 with lrow[1]:
@@ -1098,6 +1223,12 @@ elif page == "⚙️ Manage":
                         unsafe_allow_html=True
                     )
                 with lrow[3]:
+                    box = lot.get("box_number") or "-"
+                    st.markdown(
+                        f"<div class='cell-muted'>{box}</div>",
+                        unsafe_allow_html=True
+                    )
+                with lrow[4]:
                     with st.container():
                         st.markdown(
                             "<div class='del-btn'>",
@@ -1109,10 +1240,13 @@ elif page == "⚙️ Manage":
                             help=f"Remove {lot['name']}"
                         ):
                             deactivate_lottery(lot["id"])
-                            st.success(f"Removed '{lot['name']}'")
+                            st.success(
+                                f"Removed '{lot['name']}'"
+                            )
                             st.rerun()
                         st.markdown(
-                            "</div>", unsafe_allow_html=True
+                            "</div>",
+                            unsafe_allow_html=True
                         )
                 st.markdown(
                     "<hr style='margin:.2rem 0;"
